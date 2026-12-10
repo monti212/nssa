@@ -1,0 +1,51 @@
+{
+  "overlay": "1.0.0",
+  "info": {
+    "title": "Cloudflare Gatekeeper OpenAPI schema overlay",
+    "version": "1.0.0"
+  },
+  "actions": [
+    {
+      "target": "$.paths['/accounts/{account_id}/workers/workers'].post.requestBody.content['application/json'].schema.allOf",
+      "description": "Cloudflare's create-Worker endpoint reuses the full workers_Worker response schema via allOf, which spuriously marks server-defaulted response fields (logpush, observability, previews_base_config, subdomain, tags, tail_consumers) as required on POST.",
+      "remove": true
+    },
+    {
+      "target": "$.paths['/accounts/{account_id}/workers/workers'].post.requestBody.content['application/json'].schema",
+      "description": "Require only Worker name on POST /accounts/{account_id}/workers/workers while preserving optional Worker configuration fields.",
+      "update": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Name of the Worker."
+          },
+          "logpush": {
+            "type": "boolean",
+            "description": "Whether Logpush is enabled for the Worker."
+          },
+          "observability": {
+            "$ref": "#/components/schemas/workers_Worker_observability"
+          },
+          "previews_base_config": {
+            "$ref": "#/components/schemas/workers_PreviewsBaseConfig"
+          },
+          "subdomain": {
+            "$ref": "#/components/schemas/workers_Worker_subdomain"
+          },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Tags associated with the Worker."
+          },
+          "tail_consumers": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/workers_Worker_tail_consumersItem" },
+            "description": "Other Workers that should consume logs from the Worker."
+          }
+        }
+      }
+    }
+  ]
+}
