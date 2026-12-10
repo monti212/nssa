@@ -381,8 +381,14 @@ type ChatContext = {
   /**
    * Set on a Chat bot connection, whose writes go through `api` as the Chat app (`self`), each
    * message's first line `prefix`. Reads still use the connected user's `ChatContext.api`.
+   * `queued` tells the conversation's driver, best effort, that the post `actionId` was queued for
+   * approval (see ChatHookDriver.queued()).
    */
-  readonly app?: { api: ChatApi; self: ChatUser; prefix: string; displayName: string; connectionId: string };
+  readonly app?: {
+    api: ChatApi; self: ChatUser; prefix: string; displayName: string; connectionId: string;
+    queued(spaceName: string, threadName: string | undefined, queuedAt: number, messageId: string | undefined,
+           actionId: number): Promise<void>;
+  };
 };
 
 type ChatScope = Pick<ChatContext, "store" | "boundSpace" | "boundThread">;
@@ -768,7 +774,7 @@ async function queueChatMessage(
   ctx: ChatContext,
   spaceName: string,
   text: string,
-  { threadName, recipients }: { threadName?: string; recipients?: string[] } = {},
+  { threadName, recipients, replyToMessage }: { threadName?: string; recipients?: string[]; replyToMessage?: string } = {},
 ): Promise<ChatMessageInfo> {
   // On a Chat bot connection the approver sees, and Google is sent, the gadget's signature line too.
   const body = ctx.app
@@ -792,6 +798,7 @@ async function queueChatMessage(
     startsThread: threadName === undefined && info.supportsThreads,
     requestId: crypto.randomUUID(),
     ...(recipients ? { recipients } : {}),
+    ...(ctx.app && replyToMessage !== undefined ? { replyToMessage } : {}),
     submittedAt: Date.now(),
   };
   const recipient = await describeConversation(ctx.api, info, ctx.self.id);
@@ -809,6 +816,8 @@ async function queueChatMessage(
     actionKind,
     autoApprovable: true,
   });
+  // A thread not yet created holds no question asked of the app, so a post in it is for none.
+  if (ctx.app) await ctx.app.queued(spaceName, threadName, action.submittedAt, action.replyToMessage, id);
   // The caller's own submission echoed back: nothing here was read from Google.
   return pendingMessageInfo(id, action, ctx.app?.self ?? ctx.self);
 }
@@ -1342,8 +1351,11 @@ class ChatMessageImpl extends ChatRpcTarget implements ChatMessage {
       throw new Error(
         "This conversation does not support threaded replies; send a new message instead.");
     }
-    return postedEntry(this.ctx,
-      await queueChatMessage(this.ctx, info.spaceId, text, { threadName: info.threadId }));
+    // A reply to a question asked of the app settles that question's note alone.
+    return postedEntry(this.ctx, await queueChatMessage(this.ctx, info.spaceId, text, {
+      threadName: info.threadId,
+      ...(pendingMessageActionId(info.id) === undefined ? { replyToMessage: info.id } : {}),
+    }));
   }
 
   async edit(text: string): Promise<void> {
@@ -1790,6 +1802,8 @@ export class GoogleChatGatekeeperImpl
       ...(app ? { app: {
         api: this.#appApi(), self: CHAT_APP_USER, prefix: botSignature(app.displayName, self.name),
         displayName: app.displayName, connectionId: this.#connectionId(),
+        queued: (spaceName, threadName, queuedAt, messageId, actionId) =>
+          this.#settleNotes(spaceName, threadName, messageId, { outcome: "queued", before: queuedAt, actionId }),
       } } : {}),
     };
   }
@@ -1850,7 +1864,19 @@ export class GoogleChatGatekeeperImpl
     const action = store.get(actionId);
     if (!action) throw new Error(`Unknown pending Google Chat action: ${actionId}`);
     await this.#exclusively(actionId, async () => {
-      const revert = await this.#perform(store, actionId, action, await this.#getSelf());
+      let revert: ChatRevertInfo;
+      try {
+        revert = await this.#perform(store, actionId, action, await this.#getSelf());
+      } catch (error) {
+        // The post waits for approval again, as the action does, so its questions' status
+        // messages no longer wait on it being sent.
+        if (this.ctx.props.app && action.type === "sendMessage") {
+          await this.#settleNotes(action.spaceName,
+            action.threadName === undefined ? undefined : store.threadName(action.threadName), action.replyToMessage,
+            { outcome: "applyFailed", before: action.submittedAt, actionId });
+        }
+        throw error;
+      }
       store.setRevert(actionId, revert);
       store.remove(actionId);
     });
@@ -1930,6 +1956,12 @@ export class GoogleChatGatekeeperImpl
         const threadName = action.threadName === undefined
           ? undefined : resolveThread(scope, action.threadName).name;
         requireInScope(scope, action.spaceName);
+        // Approved, so its questions no longer wait on their owner, however long Google takes. A
+        // thread not yet created, which this send then refuses, holds no question.
+        if (app) {
+          await this.#settleNotes(action.spaceName, threadName, action.replyToMessage,
+            { outcome: "applying", before: action.submittedAt, actionId });
+        }
         if (app && (await api.getMembership(action.spaceName, self.id))?.state !== "joined") {
           throw new Error("The person who connected this gadget is no longer in this Google Chat conversation, " +
             "so it can't post there. Deny this message.");
@@ -1986,6 +2018,13 @@ export class GoogleChatGatekeeperImpl
         }
         store.setSentMessage(actionId, created);
         store.rebaseEdits(spaceName, created.id, action.text, created.formattedText);
+        // Its time, when Google gave one, and when the gadget queued it, tell the questions it
+        // answered from those asked since.
+        if (app) {
+          await this.#settleNotes(spaceName, threadName, action.replyToMessage, {
+            outcome: "answered", replyTime: created.createdAt.valueOf() || undefined, before: action.submittedAt, actionId,
+          });
+        }
         return { type: "sentMessage", messageName: created.id };
       }
       case "updateMessage": {
@@ -2051,9 +2090,60 @@ export class GoogleChatGatekeeperImpl
     // Later actions in the same conversation were written against a simulation that included
     // this one, so the gadget has to start again.
     const restart = store.listForSpace(chatActionSpaceName(action)).some(entry => entry.id > actionId);
-    if (action.type === "sendMessage" && store.wasAttempted(actionId)) store.markWithdrawnAttempt(actionId);
+    const attempted = action.type === "sendMessage" && store.wasAttempted(actionId);
+    if (attempted) store.markWithdrawnAttempt(actionId);
     store.remove(actionId);
+    if (this.ctx.props.app && action.type === "sendMessage") {
+      const threadName = action.threadName === undefined ? undefined : store.threadName(action.threadName);
+      // A question asked after the gadget queued this post is not one it was denied for.
+      await this.#settleNotes(action.spaceName, threadName, action.replyToMessage, attempted
+        ? { outcome: "withdrawn", messageName: `${action.spaceName}/messages/${clientMessageId(action)}`,
+            before: action.submittedAt, actionId }
+        : { outcome: "declined", before: action.submittedAt, actionId });
+    }
     return restart ? { restart } : undefined;
+  }
+
+  /**
+   * Tell the conversation's driver that the post `actionId` of this Chat bot connection's, queued
+   * at `before` in `threadName` (undefined outside a thread), replying to `messageId` when a reply
+   * to one, was queued for approval, is being sent, failed to be sent, was sent at `replyTime`, or
+   * was denied, perhaps after an attempt that may have sent it as `messageName`, so that it updates
+   * the status messages of the questions it answers there (see ChatHookDriver.answered()). Best
+   * effort: the post's outcome stands either way.
+   */
+  async #settleNotes(spaceName: string, threadName: string | undefined, messageId: string | undefined, settlement:
+                       | { outcome: "queued" | "applying" | "applyFailed" | "declined"; before: number; actionId: number }
+                       | { outcome: "answered"; replyTime?: number; before: number; actionId: number }
+                       | { outcome: "withdrawn"; messageName: string; before: number; actionId: number }): Promise<void> {
+    try {
+      const driver = this.ctx.exports.ChatHookDriver.getByName(spaceName);
+      const connectionId = this.#connectionId();
+      switch (settlement.outcome) {
+        case "queued":
+          await driver.queued(connectionId, threadName, settlement.before, messageId, settlement.actionId);
+          break;
+        case "applying":
+          await driver.applying(connectionId, threadName, settlement.before, messageId, settlement.actionId);
+          break;
+        case "applyFailed":
+          await driver.applyFailed(connectionId, threadName, settlement.before, messageId, settlement.actionId);
+          break;
+        case "answered":
+          await driver.answered(connectionId, threadName, settlement.replyTime, settlement.before, messageId,
+            settlement.actionId);
+          break;
+        case "declined":
+          await driver.declined(connectionId, threadName, settlement.before, messageId, settlement.actionId);
+          break;
+        case "withdrawn":
+          await driver.withdrawn(connectionId, threadName, settlement.messageName, settlement.before, messageId,
+            settlement.actionId);
+          break;
+      }
+    } catch (error) {
+      logger.warn("failed to update the Chat app's notes on a question", { event: "chat.app.note.failed", error });
+    }
   }
 
   async revertAction(actionId: number): Promise<RevertResult> {
