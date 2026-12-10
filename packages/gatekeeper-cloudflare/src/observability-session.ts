@@ -8,8 +8,9 @@
 
 import { RpcStub, RpcTarget } from "cloudflare:workers";
 import { validateRpc } from "capnweb-validate";
+ import { summarizeConfinementFilter } from "./confinement.js";
 import type { ApprovalQueue, ObservationDescription } from "@gadgets/workshop-shared/gatekeeper";
-import type { CloudflareObservabilityApi } from "./observability-api.js";
+import { parseObservabilityTimeframe, type CloudflareObservabilityApi } from "./observability-api.js";
 import type {
   CloudflareObservabilityCalculationQuery,
   CloudflareObservabilityCalculationResult,
@@ -38,22 +39,7 @@ const MAX_TARGET_LENGTH = 120;
 
 /** A bounded, value-free description of a filter, for an approval-queue entry. */
 export function summarizeFilter(filter?: CloudflareObservabilityFilter): string {
-  if (!filter) return "none";
-  const conditions: string[] = [];
-  const pending = [filter];
-  let combination = "";
-  while (pending.length > 0 && conditions.length <= MAX_SUMMARIZED_CONDITIONS) {
-    const current = pending.shift()!;
-    if (current.kind === "group") {
-      combination = current.filterCombination;
-      pending.push(...current.filters);
-    } else {
-      conditions.push(`${current.key} ${current.operation}`);
-    }
-  }
-  const shown = conditions.slice(0, MAX_SUMMARIZED_CONDITIONS);
-  const overflow = conditions.length > shown.length || pending.length > 0;
-  return `${shown.join(combination === "or" ? " or " : ", ")}${overflow ? ", ..." : ""}`;
+  return summarizeConfinementFilter(filter, MAX_SUMMARIZED_CONDITIONS);
 }
 
 @validateRpc()
@@ -84,9 +70,11 @@ export class CloudflareObservabilitySessionImpl extends RpcTarget
   [Symbol.dispose](): void { this.#queue[Symbol.dispose](); }
 
   #queryDescription(options?: CloudflareObservabilityDiscoveryOptions): string {
-    const timeframe = options?.timeframe
-      ? `${options.timeframe.from.toISOString()} to ${options.timeframe.to.toISOString()}`
-      : "the last hour";
+    let timeframe = "the last hour";
+    if (options?.timeframe) {
+      const parsed = parseObservabilityTimeframe(options.timeframe);
+      timeframe = `${new Date(parsed.from).toISOString()} to ${new Date(parsed.to).toISOString()}`;
+    }
     return `${this.#target}; timeframe ${timeframe}; ` +
       `filter ${summarizeFilter(options?.filter)}; search ${options?.search ? "yes" : "no"}`;
   }

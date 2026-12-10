@@ -8,10 +8,26 @@
 import { DurableObject, RpcStub, RpcTarget, WorkerEntrypoint } from "cloudflare:workers";
 import type { GatekeeperUserVerifier, GitCache, GitObjectType, GitOid }
   from "@gadgets/workshop-shared/gatekeeper";
-import type { CloudflareObservabilityGatekeeper } from "../src/cloudflare.js";
-
+import type {
+  ConnectHandoff,
+  GatekeeperUser,
+} from "@gadgets/workshop-shared/gatekeeper";
+import {
+  CloudflareObservabilityGatekeeper,
+  CloudflareVerifier,
+  GatekeeperUserImpl,
+  GatekeeperVendor,
+} from "../src/cloudflare.js";
 export { default } from "../src/cloudflare.js";
 export * from "../src/cloudflare.js";
+
+/**
+ * Undecorated subclass so vitest-pool-workers registers the WorkerEntrypoint in `ctx.exports`
+ * under the capnweb-validate Vite plugin (matching gatekeeper-gitlab/gatekeeper-microsoft).
+ */
+export class TestVendor extends GatekeeperVendor {}
+export class TestUser extends GatekeeperUserImpl {}
+export class TestCloudflareVerifier extends CloudflareVerifier {}
 
 type GatekeeperProps = {
   userObjectId: string;
@@ -22,19 +38,21 @@ type GatekeeperProps = {
 export type TestExports = {
   CloudflareObservabilityGatekeeper(options: { props: GatekeeperProps }):
     DurableObjectClass<CloudflareObservabilityGatekeeper>;
+  TestVendor: Fetcher<TestVendor>;
+  TestUser(options: { props: { userObjectId: string } }): Fetcher<TestUser>;
+  TestCloudflareVerifier(options: { props: { userObjectId: string } }): Fetcher<TestCloudflareVerifier>;
   TestConnectCallback(options: { props: { label: string } }): Fetcher<TestConnectCallback>;
 };
 
 /**
- * Stands in for the git cache the overseer passes to `applyAction()`. This read-only gatekeeper
- * never touches it, so every method just throws.
+ * Stands in for the git cache the overseer passes to `applyAction()`.
  */
 class TestGitCache extends RpcTarget implements GitCache {
-  async get(_id: GitOid): Promise<{type: GitObjectType, content: Uint8Array} | null> {
+  async get(_id: GitOid): Promise<{ type: GitObjectType; content: Uint8Array } | null> {
     throw new Error("not implemented");
   }
   async has(_id: GitOid): Promise<boolean> { throw new Error("not implemented"); }
-  async stat(_id: GitOid): Promise<{type: GitObjectType, size: number} | null> {
+  async stat(_id: GitOid): Promise<{ type: GitObjectType; size: number } | null> {
     throw new Error("not implemented");
   }
   async put(_type: GitObjectType, _content: Uint8Array): Promise<GitOid> {
@@ -73,15 +91,35 @@ class TestVerifier extends RpcTarget {
 
 /** The labels of the `TestConnectCallback`s notified of credential expiry, in arrival order. */
 export const expiryNotices: string[] = [];
+/** Recorded connect/reconnect completions from `TestConnectCallback`. */
+export const connectCompletions: Array<{ label: string; kind: "complete" | "reconnect"; stageId?: string }> = [];
+/** Optional per-label hooks for injecting async races or failures in `TestConnectCallback`. */
+export const callbackHooks = new Map<string, {
+  onCredentialsExpired?: () => Promise<void>;
+  onReconnectComplete?: (stageId: string) => Promise<void>;
+}>();
 
 /** Stands in for the Workshop's connect callback, which an account stores to report expiry. */
 export class TestConnectCallback extends WorkerEntrypoint<Env, { label: string }> {
   async credentialsExpired(): Promise<void> {
     expiryNotices.push(this.ctx.props.label);
+    await callbackHooks.get(this.ctx.props.label)?.onCredentialsExpired?.();
+  }
+
+  async credentialsRestored(): Promise<void> {}
+  async complete(_user: Fetcher<GatekeeperUser>, _expiresAt?: Date): Promise<ConnectHandoff> {
+    connectCompletions.push({ label: this.ctx.props.label, kind: "complete" });
+    return { targetOrigin: "https://workshop.test", ticket: `ticket-${this.ctx.props.label}` };
+  }
+
+  async reconnectComplete(stageId: string, _expiresAt?: Date): Promise<ConnectHandoff> {
+    connectCompletions.push({ label: this.ctx.props.label, kind: "reconnect", stageId });
+    await callbackHooks.get(this.ctx.props.label)?.onReconnectComplete?.(stageId);
+    return { targetOrigin: "https://workshop.test", ticket: `reconnect-${stageId}` };
   }
 }
 
-export class TestHooks extends DurableObject<Env> {
+export class TestHooks extends DurableObject<Cloudflare.Env> {
   #gatekeeper(facetName: string, props: GatekeeperProps) {
     const exports = this.ctx.exports as unknown as TestExports;
     return this.ctx.facets.get<CloudflareObservabilityGatekeeper>(facetName, () => ({
@@ -89,15 +127,9 @@ export class TestHooks extends DurableObject<Env> {
     }));
   }
 
-  /**
-   * Run `addObserver` against a verifier with a known answer. Returns the thrown message, or null
-   * when the collaborator was admitted, so the test can assert on both outcomes.
-   */
   async addObserver(
     facetName: string, props: GatekeeperProps, outcome: boolean | string,
   ): Promise<string | null> {
-    // A local RpcTarget stands in for the remote verifier the overseer would pass; only
-    // `hasObservabilityAccess` is ever called on it.
     const verifier = new RpcStub(new TestVerifier(outcome)) as unknown as
       Fetcher<GatekeeperUserVerifier>;
     try {
@@ -108,10 +140,6 @@ export class TestHooks extends DurableObject<Env> {
     }
   }
 
-  /**
-   * Run `verifyObserverAccess` for observers, keyed by ID, whose verifiers have known answers.
-   * Returns the allowed observer IDs or the thrown message, and what each verifier was asked.
-   */
   async verifyObserverAccess(
     facetName: string, props: GatekeeperProps,
     outcomes: Record<string, boolean | string>, subresources: string[],
@@ -130,7 +158,34 @@ export class TestHooks extends DurableObject<Env> {
     return { result, asked: Object.fromEntries(verifiers.map(({ id, target }) => [id, target.asked])) };
   }
 
-  /** The resource description for a binding, which encodes the account/Worker split. */
+  async checkConnectedObserver(
+    facetName: string, props: GatekeeperProps, observerUserObjectId: string, subresources: string[],
+  ): Promise<{ allowedObserverIds: string[]; admitted: boolean }> {
+    const exports = this.ctx.exports as unknown as TestExports;
+    const verifier = exports.TestCloudflareVerifier({ props: { userObjectId: observerUserObjectId } });
+    const binding = this.#gatekeeper(facetName, props);
+    const { allowedObserverIds } = await binding.verifyObserverAccess(
+      [{ id: "observer", verifier }], subresources,
+    );
+    let admitted = true;
+    try {
+      await binding.addObserver("observer", verifier);
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("does not have access to the bound Workers telemetry")) throw error;
+      admitted = false;
+    }
+    return { allowedObserverIds, admitted };
+  }
+
+  async ensureResources(userObjectId: string, patterns: string[]): Promise<{ url?: string }> {
+    const exports = this.ctx.exports as unknown as TestExports;
+    return exports.TestUser({ props: { userObjectId } }).ensureResources(patterns);
+  }
+
+  async reconnectUser(userObjectId: string): Promise<{ url: string }> {
+    const exports = this.ctx.exports as unknown as TestExports;
+    return exports.TestUser({ props: { userObjectId } }).reconnect();
+  }
   async describeResource(
     facetName: string, props: GatekeeperProps,
   ): Promise<{ url: string; title: string; suggestedBindingName: string }> {
@@ -139,12 +194,8 @@ export class TestHooks extends DurableObject<Env> {
     return { url, title, suggestedBindingName };
   }
 
-  /** Confirms the read-only resource refuses every mutating gatekeeper operation. */
   async applyActionMessage(facetName: string, props: GatekeeperProps): Promise<string> {
     try {
-      // The overseer always passes an action-scoped git cache with the apply call, and the
-      // validator (sharpened by the `Gatekeeper` interface) requires it, so the test passes a
-      // stand-in the same way.
       await this.#gatekeeper(facetName, props).applyAction(1, new RpcStub(new TestGitCache()));
       return "did not throw";
     } catch (error) {
