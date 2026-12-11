@@ -34,7 +34,7 @@
     "@gadgets/scripts": "workspace:*",
     "@gadgets/workshop-shared": "workspace:*",
     "@types/node": "26.1.0",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitest/browser-playwright": "catalog:",
     "playwright": "catalog:",
