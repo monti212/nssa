@@ -9,6 +9,12 @@ export type GoogleCalendarCapabilities = {
    * account. Only busy time blocks are returned, never event details from other calendars.
    */
   availabilityMode: CalendarAvailabilityMode;
+  /**
+   * Whether the user kept this connection to reading. A read-only connection's `createEvent` and
+   * `updateEvent` always throw; otherwise they need the connected account's role to allow changes
+   * (see `getCalendar().accessRole`).
+   */
+  readOnly: boolean;
 };
 
 /** Metadata about the Google Calendar this session is scoped to. */
@@ -195,7 +201,10 @@ export interface GoogleCalendarSession {
   }): Promise<PersonAvailability[]>;
 
   /**
-   * Create a new event on the selected calendar.
+   * Create a new event on the selected calendar. Throws if the connection is read-only
+   * (`getCapabilities().readOnly`) or the connected account can only read the calendar;
+   * `getCalendar().accessRole` says the latter beforehand (`writerWithoutPrivateAccess`, `writer`
+   * and `owner` can write).
    *
    * The event appears in subsequent `listEvents()` calls immediately with a temporary ID. Until it
    * has been committed to Google Calendar it has no real Google event ID, so it cannot yet be
@@ -204,7 +213,10 @@ export interface GoogleCalendarSession {
   createEvent(event: CalendarEventDraft, opts?: { sendUpdates?: CalendarSendUpdates }): Promise<void>;
 
   /**
-   * Update an existing event on the selected calendar.
+   * Update an existing event on the selected calendar. Throws if the connection is read-only
+   * (`getCapabilities().readOnly`) or the connected account can only read the calendar;
+   * `getCalendar().accessRole` says the latter beforehand (`writerWithoutPrivateAccess`, `writer`
+   * and `owner` can write).
    *
    * Pass only the fields you want to change. To reschedule an event, set `start` and `end`. To
    * edit the agenda, set `description`. The change appears in subsequent `listEvents()` calls
