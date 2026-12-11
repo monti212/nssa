@@ -51,8 +51,8 @@
   },
   "devDependencies": {
     "@gadgets/scripts": "workspace:*",
-    "@tanstack/router-plugin": "^1.169.0",
-    "@types/react": "^19.3.0",
+    "@tanstack/router-plugin": "^1.170.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.2.0",
     "@vitest/browser-playwright": "catalog:",
