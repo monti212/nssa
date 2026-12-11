@@ -4,10 +4,11 @@ import {
   GatekeeperVendor as GatekeeperVendorIface, Gatekeeper, GatekeeperUserVerifier, VendorDescription,
   GatekeeperConnectCallback, GatekeeperConnectOptions, AccountDescription,
   SupportedResource, ResourceConfiguratorFrame, ResourceDescription, ApprovalQueue, ActionKind,
-  GitCache, stripTrailingSlashes, workerVersionTag, type ConnectHandoff,
+  ActionDescription, GitCache, stripTrailingSlashes, workerVersionTag, type ConnectHandoff,
   resourceTypeUrlPattern, requestedResourceUrlPatterns, getGrantedResourceTypeIds,
 } from "@gadgets/workshop-shared/gatekeeper";
-import { KvTtlCache } from "@gadgets/gatekeeper-kit/cache";
+ import { buildDescription, sanitizeTitle } from "@gadgets/gatekeeper-kit/action-description";
+ import { KvTtlCache } from "@gadgets/gatekeeper-kit/cache";
  import {
    NONCE_KEY,
    advanceToOAuth,
@@ -52,10 +53,12 @@ import {
 } from "./oauth";
  import { fetchIdentity, type CloudflareIdentity } from "./cloudflare-api";
 import {
+  ALL_CLOUDFLARE_RESOURCES,
   ACCOUNT_OBSERVABILITY_RESOURCE,
   WORKER_OBSERVABILITY_RESOURCE,
-  OBSERVABILITY_RESOURCES,
   WORKER_SCRIPT_RESOURCE,
+  WORKER_CREATION_SCOPES,
+  assertCreatableWorkerScriptName,
   grantedCloudflareResourcePatterns,
   grantedCloudflarePatternsWithPrivateGrants,
   grantedObservabilityResourcePatterns,
@@ -73,17 +76,28 @@ import { probeCloudflareSubresourceAccess } from "./platform-api.js";
 import { CloudflareObservabilitySessionImpl } from "./observability-session.js";
 import {
   CloudflareAccountConfiguratorUI,
+  CloudflarePlatformConfiguratorUI,
+  CloudflareWorkerCreationConfiguratorUI,
   CloudflareWorkerConfiguratorUI,
 } from "./cloudflare-configurators.js";
 
 import ACCOUNT_CONFIGURATOR_HTML from "./generated/cloudflare-account-configurator-ui.txt";
 import WORKER_CONFIGURATOR_HTML from "./generated/cloudflare-worker-configurator-ui.txt";
+import WORKER_SCRIPT_CONFIGURATOR_HTML from "./generated/cloudflare-worker-script-configurator-ui.txt";
+import WORKER_CREATION_CONFIGURATOR_HTML from "./generated/cloudflare-worker-creation-configurator-ui.txt";
 import { VENDOR_ID } from "./vendor.js";
 import type { CloudflareObservabilitySession } from "./types.js";
 import TYPES_CODE from "./types.txt";
+import WORKER_SCRIPT_TYPES_CODE from "./worker-script-types.txt";
 import { obsContext } from "./observability.js";
 import type { CloudflareVerifierApi } from "./observer-verifier.js";
 export type { CloudflareVerifierApi } from "./observer-verifier.js";
+export {
+  CloudflareWorkerScriptGatekeeper,
+  type CloudflareWorkerScriptGatekeeperProps,
+} from "./gatekeepers/worker-script-gatekeeper.js";
+
+const ALL_TYPES_CODE = [TYPES_CODE, WORKER_SCRIPT_TYPES_CODE].join("\n\n");
 const logger = obsContext.createLogger({
   component: "gatekeeper.cloudflare", vendorId: VENDOR_ID,
 });
@@ -303,11 +317,11 @@ export class GatekeeperVendor extends WorkerEntrypoint<Env> implements Gatekeepe
       url: "https://cloudflare.com",
       logo: { url: CLOUDFLARE_LOGO_URL },
       color: "#fbece0",
-      tagline: "Sign in, use AI Gateway, and inspect Workers Observability",
+      tagline: "Sign in, use AI Gateway, Workers Observability & Workers Deploy",
       description:
-        "Sign in with your Cloudflare account and use your own Cloudflare AI Gateway credits for " +
-        "usage beyond the free tier. You can also connect Workers Observability to inspect logs, " +
-        "invocations, traces, and aggregate metrics.",
+          "Sign in with your Cloudflare account and use your own Cloudflare AI Gateway credits for " +
+          "usage beyond the free tier. You can also connect Workers Observability to inspect logs, " +
+          "invocations, traces, and aggregate metrics, and Workers Deploy to manage and deploy Cloudflare Workers.",
       providesAuth: true,
     };
   }
@@ -323,18 +337,52 @@ export class GatekeeperVendor extends WorkerEntrypoint<Env> implements Gatekeepe
     const authOnly = options?.scopes === "auth";
     const scopes = authOnly
       ? AUTH_SCOPES
-      : persistentScopesForResources(requestedResourceUrlPatterns(options, OBSERVABILITY_RESOURCES));
+      : persistentScopesForResources(requestedResourceUrlPatterns(options, ALL_CLOUDFLARE_RESOURCES));
     await this.ctx.exports.UserAccount.get(userObjectId)
         .setCallback(callback, initiationNonce, scopes, authOnly);
     return { url: `${getBaseUrl(this.env)}/${userObjectId.toString()}/${initiationNonce}` };
   }
 
   async getSupportedResources(): Promise<SupportedResource[]> {
-    return OBSERVABILITY_RESOURCES;
+    return ALL_CLOUDFLARE_RESOURCES;
+  }
+
+  async createResource(
+    resourceTypeId: string,
+    title: string,
+  ): Promise<{
+    class: DurableObjectClass<Gatekeeper<any>>;
+    resource: SupportedResource;
+    action: ActionDescription;
+  }> {
+    const resourceUrlPattern = resourceTypeUrlPattern(ALL_CLOUDFLARE_RESOURCES, resourceTypeId);
+    if (resourceUrlPattern !== WORKER_SCRIPT_RESOURCE.urlPattern) {
+      throw new Error(`Unsupported creatable Cloudflare resource type: ${resourceTypeId}`);
+    }
+    const scriptName = assertCreatableWorkerScriptName(title);
+    const desc = buildDescription(
+      "Creates a new Cloudflare Worker script in the Cloudflare account you choose. " +
+        "No code is deployed until a version is uploaded and deployed.",
+    )
+      .inline("Worker name", scriptName)
+      .finish();
+    return {
+      class: this.ctx.exports.CloudflareWorkerScriptGatekeeper({
+        props: { creation: { scriptName } },
+      }),
+      resource: WORKER_SCRIPT_RESOURCE,
+      action: {
+        title: sanitizeTitle(`Create Cloudflare Worker "${scriptName}"`),
+        ...desc,
+        implementsRevert: false,
+        autoApprovable: false,
+        awaitDecision: true,
+      },
+    };
   }
 
   async getTypeScriptTypes(): Promise<string> {
-    return TYPES_CODE;
+    return ALL_TYPES_CODE;
   }
 }
 
@@ -802,13 +850,13 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
       account.getAccessToken().catch(() => null), account.getGrantedScopes(),
     ]);
     const identity = token ? await fetchIdentity(token) : null;
-    const grantedResourceUrlPatterns = grantedObservabilityResourcePatterns(grantedScopes);
+    const grantedResourceUrlPatterns = grantedCloudflareResourcePatterns(grantedScopes);
     return {
       displayName: identity?.displayName,
       uniqueName: identity?.email,
       avatar: { url: CLOUDFLARE_LOGO_URL },
       grantedResourceUrlPatterns,
-      grantedResourceTypeIds: getGrantedResourceTypeIds({ grantedResourceUrlPatterns }, OBSERVABILITY_RESOURCES),
+      grantedResourceTypeIds: getGrantedResourceTypeIds({ grantedResourceUrlPatterns }, ALL_CLOUDFLARE_RESOURCES),
     };
   }
 
@@ -843,7 +891,7 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
   }
 
   async getSupportedResources(): Promise<SupportedResource[]> {
-    return OBSERVABILITY_RESOURCES;
+    return ALL_CLOUDFLARE_RESOURCES;
   }
 
   async getGatekeeperClassFor(url: string): Promise<{
@@ -868,10 +916,19 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
           resource: WORKER_OBSERVABILITY_RESOURCE,
         };
       case "worker-script":
-        throw new Error(`Unsupported Cloudflare resource URL: ${url}`);
+        return {
+          class: this.ctx.exports.CloudflareWorkerScriptGatekeeper({
+            props: { userObjectId, accountId: parsed.accountId, scriptName: parsed.scriptName },
+          }),
+          resource: WORKER_SCRIPT_RESOURCE,
+        };
     }
   }
 
+   async #hasWorkerAdminAccess(): Promise<boolean> {
+     const scopes = await this.#account().getGrantedScopes();
+     return WORKER_CREATION_SCOPES.every((scope) => scopes.includes(scope));
+   }
 
    async startResourceConfigurator(resourceUrlPattern: string): Promise<ResourceConfiguratorFrame> {
      resourceUrlPattern = resourceTypeUrlPattern(await this.getSupportedResources(), resourceUrlPattern);
@@ -888,9 +945,36 @@ export class GatekeeperUserImpl extends WorkerEntrypoint<Env, GatekeeperUserImpl
          ui: new RpcStub(new CloudflareWorkerConfiguratorUI(getToken)),
        };
      }
+     if (resourceUrlPattern === WORKER_SCRIPT_RESOURCE.urlPattern) {
+       return {
+         iframeHtml: WORKER_SCRIPT_CONFIGURATOR_HTML,
+         ui: new RpcStub(
+           new CloudflarePlatformConfiguratorUI(getToken, () => this.#hasWorkerAdminAccess()),
+         ),
+       };
+     }
      throw new Error(`Unsupported Cloudflare resource configurator type: ${resourceUrlPattern}`);
    }
 
+   async startCreationConfigurator(
+     resourceTypeId: string,
+     _purpose?: "create" | "save",
+   ): Promise<ResourceConfiguratorFrame> {
+     const resourceUrlPattern = resourceTypeUrlPattern(
+       await this.getSupportedResources(),
+       resourceTypeId,
+     );
+     if (resourceUrlPattern !== WORKER_SCRIPT_RESOURCE.urlPattern) {
+       throw new Error(`Unsupported Cloudflare creation configurator type: ${resourceTypeId}`);
+     }
+     const getToken = (opts?: AccessTokenOptions) => this.#account().getAccessToken(opts);
+     return {
+       iframeHtml: WORKER_CREATION_CONFIGURATOR_HTML,
+       ui: new RpcStub(
+         new CloudflareWorkerCreationConfiguratorUI(getToken, () => this.#hasWorkerAdminAccess()),
+       ),
+     };
+   }
   async revoke(): Promise<void> {
     await this.#account().revoke();
   }
