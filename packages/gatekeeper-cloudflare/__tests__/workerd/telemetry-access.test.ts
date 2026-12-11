@@ -5,6 +5,7 @@
 
 import { env, runInDurableObject } from "cloudflare:test";
 import { stageCredentials } from "@gadgets/gatekeeper-kit/credential-stage";
+import { KvTtlCache } from "@gadgets/gatekeeper-kit/cache";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BILLING_SCOPES } from "../../src/oauth";
 import type { UserAccount } from "../worker.js";
@@ -33,47 +34,74 @@ function inAccount<R>(test: (account: UserAccount, state: DurableObjectState) =>
 }
 
 /**
- * Stubs Cloudflare: the telemetry API answers each probe with `statusFor(token, accountId)`, and
- * the token endpoint with `refresh()`, refusing every refresh by default. Returns the probes the
- * telemetry API was sent, as `<token> <accountId>`.
+ * Stubs Cloudflare: the telemetry API answers each probe with `statusFor(token, accountId, endpoint)`,
+ * and the token endpoint with `refresh()`, refusing every refresh by default. Returns the probes the
+ * telemetry API was sent, as `<token> <accountId> <endpoint>`.
  */
 function cloudflare(
-  statusFor: (token: string, accountId: string) => number | Promise<number>,
+  statusFor: (token: string, accountId: string, endpoint: string) => number | Promise<number> | Response | Promise<Response>,
   refresh = () => Response.json({ error: "invalid_grant" }, { status: 400 }),
 ): string[] {
   const asked: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     if (init.body instanceof URLSearchParams) return refresh();
     const token = new Headers(init.headers).get("Authorization")!.slice("Bearer ".length);
-    // `/client/v4/accounts/<accountId>/workers/observability/telemetry/keys`
-    const accountId = new URL(url).pathname.split("/")[4]!;
-    asked.push(`${token} ${accountId}`);
-    const status = await statusFor(token, accountId);
+    const parsed = new URL(url);
+    const accountId = parsed.pathname.split("/")[4]!;
+    const endpoint = parsed.pathname.split("/").at(-1)!;
+    asked.push(`${token} ${accountId} ${endpoint}`);
+    const status = await statusFor(token, accountId, endpoint);
+    if (status instanceof Response) return status;
     return status === 200
-      ? Response.json({ success: true, result: [{ key: "$metadata.level", type: "string", lastSeenAt: 1 }] })
+      ? Response.json({
+          success: true,
+          result: endpoint === "queries"
+            ? []
+            : [{ key: "$metadata.level", type: "string", lastSeenAt: 1 }],
+        })
       : Response.json({ success: false, errors: [{ code: 10000, message: "refused" }] }, { status });
   }));
   return asked;
 }
 
 describe("UserAccount.checkTelemetryAccess", () => {
-  it.each([
-    ["an allowed", 200, true, 15 * 60_000],
-    ["a denied", 403, false, 15_000],
-  ])("reuses %s answer until it expires", async (_, status, allowed, ttl) => {
+  it("does not reuse a cached verdict from the old keys-only probe", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: START });
-    const asked = cloudflare(() => status);
+    const asked = cloudflare((_token, _accountId, endpoint) => endpoint === "queries" ? 403 : 200);
 
-    await inAccount(async account => {
+    await inAccount(async (account, { storage }) => {
+      const oldCache = new KvTtlCache(storage.kv, () => "legacy", { name: "access" });
+      await oldCache.cached(ACCOUNT_ID, () => 15 * 60_000, async () => true);
+      expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([false]);
+    });
+    expect(asked).toEqual([`access-1 ${ACCOUNT_ID} queries`]);
+  });
+
+  it.each([
+    { role: "account-wide", queries: 200, keys: 200, allowed: true, ttl: 15 * 60_000 },
+    { role: "Worker-only", queries: 403, keys: 200, allowed: false, ttl: 15_000 },
+    { role: "without live telemetry", queries: 200, keys: 403, allowed: false, ttl: 15_000 },
+  ])("requires both checks for an upgraded $role grant", async ({ queries, keys, allowed, ttl }) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: START });
+    const asked = cloudflare((_token, _accountId, endpoint) => endpoint === "queries" ? queries : keys);
+
+    await inAccount(async (account, { storage }) => {
+      storage.kv.put("grantedScopes", [...BILLING_SCOPES, "workers-observability.read", "workers-scripts.metadata_read"]);
       expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([allowed]);
+      expect(asked).toEqual(
+        queries !== 200
+          ? [`access-1 ${ACCOUNT_ID} queries`]
+          : [`access-1 ${ACCOUNT_ID} queries`, `access-1 ${ACCOUNT_ID} keys`],
+      );
+
       vi.setSystemTime(START + ttl - 1);
       expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([allowed]);
-      expect(asked).toHaveLength(1);
+      expect(asked).toHaveLength(queries !== 200 ? 1 : 2);
 
       vi.setSystemTime(START + ttl);
       expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([allowed]);
+      expect(asked).toHaveLength(queries !== 200 ? 2 : 4);
     });
-    expect(asked).toHaveLength(2);
   });
 
   it("asks afresh once the account is reconnected", async () => {
@@ -91,17 +119,24 @@ describe("UserAccount.checkTelemetryAccess", () => {
 
       expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([false]);
     });
-    expect(asked).toEqual([`access-1 ${ACCOUNT_ID}`, `access-2 ${ACCOUNT_ID}`]);
+    expect(asked).toEqual([
+      `access-1 ${ACCOUNT_ID} queries`,
+      `access-1 ${ACCOUNT_ID} keys`,
+      `access-2 ${ACCOUNT_ID} queries`,
+    ]);
   });
 
-  it("never caches one grant's answer under the grant that replaced it mid-check", async () => {
-    // Alice's check of two accounts is overtaken by a reconnect as Bob, who can read neither.
+  it.each([
+    { mode: "cached verification", useCache: true, accountIds: [ACCOUNT_ID, OTHER_ACCOUNT_ID] },
+    { mode: "uncached admission", useCache: false, accountIds: [ACCOUNT_ID] },
+  ])("rejects a verdict overtaken by reconnect during $mode", async ({ useCache, accountIds }) => {
+    // Alice's check is overtaken by a reconnect as Bob, who can read neither.
     vi.useFakeTimers({ toFake: ["Date"], now: START });
     const reached = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const asked = cloudflare(async (token, accountId) => {
+    const asked = cloudflare(async (token, accountId, endpoint) => {
       if (token !== "access-1") return 403;
-      if (accountId === ACCOUNT_ID) {
+      if (accountId === ACCOUNT_ID && endpoint === "queries") {
         reached.resolve();
         await release.promise;
       }
@@ -109,7 +144,7 @@ describe("UserAccount.checkTelemetryAccess", () => {
     });
 
     await inAccount(async (account, { storage }) => {
-      const check = account.checkTelemetryAccess([ACCOUNT_ID, OTHER_ACCOUNT_ID]);
+      const check = account.checkTelemetryAccess(accountIds, { useCache });
       await reached.promise;
       await account.commitReconnect(stageCredentials(storage.kv, {
         refreshToken: "refresh-2",
@@ -118,11 +153,11 @@ describe("UserAccount.checkTelemetryAccess", () => {
       }, Date.now()));
       release.resolve();
 
-      // Its answers come from two principals, so it can't answer for either.
+      // Its answers come from two principals, so it must not be returned or used for another account.
       await expect(check).rejects.toThrow("reconnected");
       expect(await account.checkTelemetryAccess([OTHER_ACCOUNT_ID])).toEqual([false]);
     });
-    expect(asked).not.toContain(`access-1 ${OTHER_ACCOUNT_ID}`);
+    expect(asked).not.toContain(`access-1 ${OTHER_ACCOUNT_ID} queries`);
   });
 
   it("denies once a refresh narrows the grant to billing, whatever it learned before", async () => {
@@ -138,7 +173,7 @@ describe("UserAccount.checkTelemetryAccess", () => {
       expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([false]);
       expect(storage.kv.get("grantedScopes")).toEqual(BILLING_SCOPES);
     });
-    expect(asked).toEqual([`access-1 ${ACCOUNT_ID}`]);
+    expect(asked).toEqual([`access-1 ${ACCOUNT_ID} queries`, `access-1 ${ACCOUNT_ID} keys`]);
   });
 
   it("denies a connection whose grant has died, whatever it learned before", async () => {
@@ -152,18 +187,74 @@ describe("UserAccount.checkTelemetryAccess", () => {
 
       expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([false]);
     });
-    expect(asked).toHaveLength(1);
+    expect(asked).toHaveLength(2);
   });
 
-  it("fails rather than denies when Cloudflare can't answer, and asks again next time", async () => {
-    vi.useFakeTimers({ toFake: ["Date"], now: START });
-    const statuses = [500, 200];
-    const asked = cloudflare(() => statuses.shift()!);
+  describe.each(["queries", "keys"] as const)("errors from %s", (failedEndpoint) => {
+    it.each([
+      { name: "5xx", failure: () => 500 },
+      { name: "rate limit", failure: () => new Response(null, { status: 429, headers: { "Retry-After": "30" } }) },
+      { name: "malformed envelope", failure: () => Response.json({ success: true, result: {} }) },
+    ])("fails rather than denies on $name, and asks again next time", async ({ failure }) => {
+      vi.useFakeTimers({ toFake: ["Date"], now: START });
+      let failed = false;
+      const asked = cloudflare((_token, _accountId, endpoint) => {
+        if (endpoint !== failedEndpoint || failed) return 200;
+        failed = true;
+        return failure();
+      });
 
-    await inAccount(async account => {
-      await expect(account.checkTelemetryAccess([ACCOUNT_ID])).rejects.toThrow();
-      expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([true]);
+      await inAccount(async account => {
+        await expect(account.checkTelemetryAccess([ACCOUNT_ID])).rejects.toThrow();
+        expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([true]);
+      });
+      expect(asked.filter(probe => probe.endsWith(` ${failedEndpoint}`))).toHaveLength(2);
     });
-    expect(asked).toHaveLength(2);
+  });
+  it("never caches a revoked grant's in-flight telemetry probe under a replacement grant after revoke()", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: START });
+    const probeEntered = Promise.withResolvers<void>();
+    const releaseProbe = Promise.withResolvers<void>();
+    const asked = cloudflare(async (token) => {
+      if (token === "access-1") {
+        probeEntered.resolve();
+        await releaseProbe.promise;
+        return 200; // Grant 1 (Alice) had access
+      }
+      return 403; // Grant 2 (Bob) does NOT have access
+    });
+
+    await inAccount(async (account, { storage }) => {
+      // Seed initial grant via commitReconnect so grantAuthority is initialized just like production.
+      await account.commitReconnect(stageCredentials(storage.kv, {
+        refreshToken: "refresh-1",
+        accessToken: { token: "access-1", expires: START + DAY_MS },
+        grantedScopes: TELEMETRY_SCOPES,
+      }, START));
+
+      const aliceCheck = account.checkTelemetryAccess([ACCOUNT_ID]);
+      await probeEntered.promise;
+
+      // Revoke calls deleteAll(), resetting KvTtlCache generation back to 0.
+      await account.revoke();
+      // Replacement grant (Bob) is installed at generation 1 (matching Alice's cache generation!).
+      await account.commitReconnect(stageCredentials(storage.kv, {
+        refreshToken: "refresh-2",
+        accessToken: { token: "access-2", expires: START + DAY_MS },
+        grantedScopes: TELEMETRY_SCOPES,
+      }, START));
+
+      // Alice's in-flight probe now finishes with 200.
+      releaseProbe.resolve();
+      await expect(aliceCheck).rejects.toThrow("reconnected");
+
+      // Bob must NOT inherit Alice's cached `true`; Bob must probe with access-2 and be denied.
+      expect(await account.checkTelemetryAccess([ACCOUNT_ID])).toEqual([false]);
+    });
+    // Alice's stale in-flight probe is fenced before touching keys with Bob's replacement token.
+    expect(asked).toEqual([
+      `access-1 ${ACCOUNT_ID} queries`,
+      `access-2 ${ACCOUNT_ID} queries`,
+    ]);
   });
 });

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CloudflareObservabilityApi,
   observabilityFieldKey,
+  parseObservabilityTimeframe,
   scopeObservabilityFilters,
   type ObservabilityFilter,
 } from "../src/observability-api";
@@ -367,6 +368,40 @@ describe("CloudflareObservabilityApi", () => {
     ]));
     expect(keys.map(entry => entry.key)).not.toContain("source.route");
     expect(values).toEqual([expect.objectContaining({ value: "api-worker" })]);
+  });
+
+  it("enforces the caller limit on direct listKeys and listValues responses", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/telemetry/keys")) {
+        return Response.json({
+          success: true,
+          result: [
+            { key: "$metadata.message", type: "string", lastSeenAt: 1 },
+            { key: "$metadata.service", type: "string", lastSeenAt: 2 },
+            { key: "$metadata.level", type: "string", lastSeenAt: 3 },
+            { key: "$metadata.requestId", type: "string", lastSeenAt: 4 },
+          ],
+        });
+      }
+      return Response.json({
+        success: true,
+        result: [
+          { key: "$metadata.service", type: "string", value: "w1", dataset: "cloudflare-workers" },
+          { key: "$metadata.service", type: "string", value: "w2", dataset: "cloudflare-workers" },
+          { key: "$metadata.service", type: "string", value: "w3", dataset: "cloudflare-workers" },
+        ],
+      });
+    }));
+
+    const api = new CloudflareObservabilityApi(async () => "token", ACCOUNT_ID);
+    const keys = await api.listKeys({ limit: 2 });
+    const values = await api.listValues("$metadata.service", "string", { limit: 2 });
+
+    expect(keys).toHaveLength(2);
+    expect(keys.map(k => k.key)).toEqual(["$metadata.message", "$metadata.service"]);
+    expect(values).toHaveLength(2);
+    expect(values.map(v => v.value)).toEqual(["w1", "w2"]);
   });
 
   it("filters foreign events from Worker-scoped invocations and cursors", async () => {
@@ -823,6 +858,48 @@ describe("CloudflareObservabilityApi", () => {
       .toEqual([{ value: "$metadata.service", type: "string" }]);
   });
 
+  it("drops foreign Worker groups from calculate() responses and logs confinement alarm", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      success: true,
+      result: {
+        statistics: { elapsed: 0.01, rows_read: 5, bytes_read: 50 },
+        calculations: [{
+          calculation: "count",
+          aggregates: [
+            { value: 3, count: 3, interval: 60, sampleInterval: 1, groups: [{ key: "$metadata.service", value: "api-worker" }] },
+            { value: 9, count: 9, interval: 60, sampleInterval: 1, groups: [{ key: "$metadata.service", value: "foreign-worker" }] },
+            { value: 4, count: 4, interval: 60, sampleInterval: 1, groups: [{ key: "$workers.scriptName", value: "foreign-alias" }] },
+          ],
+          series: [{
+            time: "2026-08-14T11:00:00Z",
+            data: [
+              { value: 3, count: 3, interval: 60, sampleInterval: 1, groups: [{ key: "$metadata.service", value: "api-worker" }] },
+              { value: 9, count: 9, interval: 60, sampleInterval: 1, groups: [{ key: "$metadata.service", value: "foreign-worker" }] },
+            ],
+          }],
+        }],
+      },
+    })));
+    const api = new CloudflareObservabilityApi(async () => "token", ACCOUNT_ID, "api-worker");
+
+    const res = await api.calculate({
+      calculations: [{ operator: "count" }],
+      groupBys: [{ value: "$metadata.service", type: "string" }],
+    });
+
+    expect(res.calculations[0]?.aggregates).toEqual([
+      { value: 3, count: 3, interval: 60, sampleInterval: 1, groups: [{ key: "$metadata.service", value: "api-worker" }] },
+    ]);
+    expect(res.calculations[0]?.series[0]?.data).toEqual([
+      { value: 3, count: 3, interval: 60, sampleInterval: 1, groups: [{ key: "$metadata.service", value: "api-worker" }] },
+    ]);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0]?.[0]).toMatchObject({
+      event: "observability.scope_filter.ignored",
+      droppedEvents: 3,
+    });
+  });
   it("rejects a calculation response missing the arrays its type guarantees", async () => {
     // `aggregates` and `series` are non-optional, so passing this through would hand the agent an
     // object whose type promises arrays that are absent -- a raw TypeError inside gadget code where a
@@ -1015,6 +1092,50 @@ describe("CloudflareObservabilityApi", () => {
     expect(trace.truncated).toBe(false);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("forces a single token refresh and retries on HTTP 401", async () => {
+    const tokenCalls: Array<{ forceRefresh?: boolean; staleToken?: string } | undefined> = [];
+    const seenAuth: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      seenAuth.push(headers.Authorization ?? "");
+      if (headers.Authorization === "Bearer stale-token") {
+        return Response.json({ success: false, errors: [{ code: 10000, message: "Unauthorized" }] }, { status: 401 });
+      }
+      return Response.json({
+        success: true,
+        result: {
+          statistics: { elapsed: 0.01, rows_read: 1, bytes_read: 10 },
+          events: {
+            count: 1,
+            events: [{
+              dataset: "cloudflare-workers",
+              timestamp: 1,
+              source: { route: "/health" },
+              $metadata: { id: "e1", service: "api-worker", level: "info" },
+            }],
+          },
+        },
+      });
+    }));
+
+    const api = new CloudflareObservabilityApi(
+      async (opts) => {
+        tokenCalls.push(opts);
+        return opts?.forceRefresh ? "fresh-token" : "stale-token";
+      },
+      ACCOUNT_ID,
+      "api-worker",
+    );
+
+    const keys = await api.listKeys();
+    expect(keys.map(k => k.key)).toContain("route");
+    expect(seenAuth).toEqual(["Bearer stale-token", "Bearer fresh-token"]);
+    expect(tokenCalls).toEqual([
+      { forceRefresh: false },
+      { forceRefresh: true, staleToken: "stale-token" },
+    ]);
+  });
 });
 
 describe("indexed field names", () => {
@@ -1171,5 +1292,141 @@ describe("indexed field names", () => {
       { kind: "filter", key: "$metadata.service", operation: "eq", type: "string", value: "api-worker" },
       { kind: "filter", key: "event", operation: "eq", type: "string", value: "x" },
     ]);
+  });
+
+  describe("timeframe input coercion", () => {
+    it("accepts ISO-8601 strings and Unix epoch milliseconds across query methods", async () => {
+      const bodies: Array<Record<string, unknown>> = [];
+      vi.stubGlobal("fetch", vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return Response.json({
+          success: true,
+          result: {
+            statistics: { elapsed: 0.01, rows_read: 1, bytes_read: 10 },
+            events: { count: 0, events: [] },
+          },
+        });
+      }));
+
+      const api = new CloudflareObservabilityApi(async () => "token", ACCOUNT_ID);
+      await api.listEvents({
+        timeframe: {
+          from: "2026-08-14T10:00:00Z",
+          to: "2026-08-14T11:30:00.000Z",
+        },
+      });
+      await api.listEvents({
+        timeframe: {
+          from: Date.parse("2026-08-14T09:00:00Z"),
+          to: Date.parse("2026-08-14T12:00:00Z"),
+        },
+      });
+
+      expect(bodies[0]?.timeframe).toEqual({
+        from: Date.parse("2026-08-14T10:00:00Z"),
+        to: Date.parse("2026-08-14T11:30:00.000Z"),
+      });
+      expect(bodies[1]?.timeframe).toEqual({
+        from: Date.parse("2026-08-14T09:00:00Z"),
+        to: Date.parse("2026-08-14T12:00:00Z"),
+      });
+    });
+
+    it("rejects malformed timestamp strings, raw digit strings, and non-finite numbers", () => {
+      expect(() =>
+        parseObservabilityTimeframe({
+          from: "not-a-timestamp",
+          to: "2026-08-14T12:00:00Z",
+        }),
+      ).toThrow(/valid dates/i);
+      expect(() =>
+        parseObservabilityTimeframe({
+          from: "1786705200000",
+          to: "2026-08-14T12:00:00Z",
+        }),
+      ).toThrow(/valid dates/i);
+      expect(() =>
+        parseObservabilityTimeframe({
+          from: Number.NaN,
+          to: TEST_NOW,
+        }),
+      ).toThrow(/valid dates/i);
+    });
+  });
+});
+
+describe("account-wide telemetry access probe", () => {
+  it("checks the account-level endpoint before probing live telemetry", async () => {
+    const api = new CloudflareObservabilityApi(async () => "observer-token", ACCOUNT_ID);
+    const base = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/observability`;
+    const fetcher = vi.fn(async (url: string, init: RequestInit) =>
+      Response.json({ success: true, result: [] }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+
+    await api.assertAccountTelemetryAccess();
+
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[0]?.[0]).toBe(`${base}/queries?perPage=5`);
+    expect(fetcher.mock.calls[0]?.[1]?.method).toBe("GET");
+    expect(fetcher.mock.calls[0]?.[1]?.body).toBeUndefined();
+    expect(fetcher.mock.calls[1]?.[0]).toBe(`${base}/telemetry/keys`);
+    expect(fetcher.mock.calls[1]?.[1]?.method).toBe("POST");
+    expect(JSON.parse(String(fetcher.mock.calls[1]?.[1]?.body))).toMatchObject({ limit: 1 });
+  });
+
+  const failures = [
+    { name: "5xx", status: 500, respond: () => new Response(null, { status: 500 }) },
+    {
+      name: "429",
+      status: 429,
+      respond: () => new Response(null, { status: 429, headers: { "Retry-After": "30" } }),
+    },
+    {
+      name: "network error",
+      status: 502,
+      respond: () => {
+        throw new TypeError("unreachable");
+      },
+    },
+    {
+      name: "timeout",
+      status: 504,
+      respond: () => {
+        throw new DOMException("timeout", "TimeoutError");
+      },
+    },
+    {
+      name: "non-array result",
+      status: 502,
+      respond: () => Response.json({ success: true, result: {} }),
+    },
+    {
+      name: "unsuccessful envelope",
+      status: 200,
+      respond: () => Response.json({ success: false, errors: [{ code: 10000, message: "nope" }] }),
+    },
+  ] as const;
+
+  describe.each(["queries", "keys"] as const)("failure at %s", (endpoint) => {
+    it.each(failures)("throws on $name", async ({ status, respond }) => {
+      const api = new CloudflareObservabilityApi(async () => "observer-token", ACCOUNT_ID);
+      const base = `https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/workers/observability`;
+      const fetcher = vi.fn(async (url: string) =>
+        url.endsWith(endpoint === "queries" ? "/queries?perPage=5" : "/telemetry/keys")
+          ? respond()
+          : Response.json({ success: true, result: [] }),
+      );
+      vi.stubGlobal("fetch", fetcher);
+
+      const assertion = expect(api.assertAccountTelemetryAccess()).rejects.toMatchObject({
+        status,
+      });
+      await vi.runAllTimersAsync();
+      await assertion;
+      if (endpoint === "queries") {
+        expect(fetcher.mock.calls.every(([url]) => url === `${base}/queries?perPage=5`)).toBe(true);
+      }
+    });
   });
 });

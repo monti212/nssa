@@ -25,7 +25,7 @@ it("walks every page rather than stopping at the provider's default page size", 
   // beyond the first page could not be selected, and searching for one found nothing.
   const urls: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
-    urls.push(String(input));
+    urls.push(input instanceof Request ? input.url : String(input));
     return urls.length === 1 ? page(names(50), 50, 62) : page(names(12, 50), 50, 62);
   }));
 
