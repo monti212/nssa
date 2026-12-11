@@ -7,6 +7,7 @@
     "dev": "echo \"run 'pnpm dev-server' in the root directory instead\" >&2 && exit 1",
     "deploy": "vp run --no-cache build:configurator && wrangler deploy",
     "compile:metadata": "node scripts/compile-cf-metadata.ts",
+    "generate:openapi": "gatekeeper-openapi-schema --out src/openapi --sha256 35b75159036c2176e2193034017c9dd0622c63ec1f72569fe8853cf12397738d --operations openapi-operations.jsonl --overlay overlays/openapi.overlay.json --scopes-extension x-forge-oauth-scopes --scopes-extension x-api-token-group",
     "test:run": "vitest run && vitest run -c vitest.worker.config.ts",
     "clean": "rm -rf dist src/generated"
   },
